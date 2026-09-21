@@ -338,41 +338,7 @@ DEFAULT_PROVIDER=gemini           # 或 claude, dashscope, openai, minimax, moon
 DEFAULT_MODEL=gemini-3.1-flash-lite-preview
 ```
 
-### 三、启动后端
-
-```bash
-python main.py
-```
-
-启动成功会看到：
-```
-INFO:     Uvicorn running on http://0.0.0.0:8000
-✓ GenomeEngine loaded · 10 personas available
-```
-
-### 四、启动桌面客户端
-
-1. 从 [GitHub Releases](https://github.com/kellyvv/OpenHer/releases) 下载 `OpenHer.app.zip`
-2. 解压得到 `OpenHer.app`
-3. 双击打开（首次需右键 → 打开 → 信任）
-4. 确保后端已在运行（步骤三），客户端会自动连接 `localhost:8000`
-
-> 💡 无需安装 Xcode，无需编译，下载即用。
-
-<details>
-<summary>🔧 开发者：从源码编译</summary>
-
-```bash
-cd desktop/OpenHer
-chmod +x run.sh
-./run.sh          # 编译并启动，.app 会自动复制到项目根目录
-```
-
-需要 macOS 14.0+ 和 Xcode 命令行工具（`xcode-select --install`）。
-
-</details>
-
-### 五、长期记忆（可选）
+### 三、长期记忆（可选）
 
 连接 [EverMemOS](https://evermind.ai) 获得跨对话的持久化记忆。
 
@@ -394,6 +360,40 @@ cd vendor/EverMemOS && docker compose up -d && uv run python src/run.py
 ```bash
 EVERMEMOS_BASE_URL=http://localhost:1995/api/v1
 ```
+
+### 四、启动后端
+
+```bash
+python main.py
+```
+
+启动成功会看到：
+```
+INFO:     Uvicorn running on http://0.0.0.0:8000
+✓ GenomeEngine loaded · 10 personas available
+```
+
+### 五、启动桌面客户端
+
+1. 从 [GitHub Releases](https://github.com/kellyvv/OpenHer/releases) 下载 `OpenHer.app.zip`
+2. 解压得到 `OpenHer.app`
+3. 双击打开（首次需右键 → 打开 → 信任）
+4. 确保后端已在运行（步骤四），客户端会自动连接 `localhost:8000`
+
+> 💡 无需安装 Xcode，无需编译，下载即用。
+
+<details>
+<summary>🔧 开发者：从源码编译</summary>
+
+```bash
+cd desktop/OpenHer
+chmod +x run.sh
+./run.sh          # 编译并启动，.app 会自动复制到项目根目录
+```
+
+需要 macOS 14.0+ 和 Xcode 命令行工具（`xcode-select --install`）。
+
+</details>
 
 ### 💬 微信接入（可选）
 
