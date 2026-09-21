@@ -112,7 +112,6 @@ class DemoController:
 
         Does NOT modify core engine — just sets existing public fields.
         """
-        import uuid as _uuid
         import time as _time
 
         result = {"injected": False, "content": content, "category": category}
@@ -130,19 +129,25 @@ class DemoController:
         evermemos = self.agent.evermemos
         if evermemos and evermemos.available and evermemos._client:
             try:
-                now_iso = _time.strftime("%Y-%m-%dT%H:%M:%S+08:00", _time.localtime())
+                now_ms = int(_time.time() * 1000)
                 group_id = getattr(self.agent, '_group_id', 'demo')
-                resp = await evermemos._client.post("/memories", json={
-                    "content": f"[demo注入-{category}] {content}",
-                    "create_time": now_iso,
-                    "message_id": str(_uuid.uuid4()),
-                    "sender": getattr(self.agent, 'user_id', 'demo_user'),
-                    "sender_name": getattr(self.agent, 'user_name', '演示者'),
-                    "role": "user",
-                    "group_id": group_id,
-                    "flush": True,
+                user_id = getattr(self.agent, 'user_id', 'demo_user')
+                resp = await evermemos._client.post("/api/v2/memory/add", json={
+                    **evermemos._scope(),
+                    "session_id": group_id,
+                    "messages": [{
+                        "sender_id": user_id,
+                        "sender_name": getattr(self.agent, 'user_name', '演示者'),
+                        "role": "user",
+                        "timestamp": now_ms,
+                        "content": f"[demo注入-{category}] {content}",
+                    }],
                 })
                 if resp.status_code in (200, 202):
+                    await evermemos._client.post("/api/v2/memory/flush", json={
+                        **evermemos._scope(),
+                        "session_id": group_id,
+                    })
                     print(f"  [demo] 💾 EverMemOS stored: HTTP {resp.status_code}", flush=True)
                 else:
                     print(f"  [demo] ⚠️ EverMemOS store HTTP {resp.status_code}", flush=True)

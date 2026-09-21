@@ -1,23 +1,24 @@
 """
-EverMemOS Client — 长期记忆适配器 (Async v4 — Self-Hosted)
+EverMemOS Client — 长期记忆适配器 (Async v5 — EverOS Cloud API v2)
 
-v4 改进：
-  P0 — 从 evermemos SDK (Cloud) 迁移到 httpx 直连 (Self-Hosted Open Source)
-  沿用 v3 全部功能：config 集中管理、超时可配、失败熔断、命中率指标
-  Foresight / Profile / RRF 检索逻辑不变
+v5 改进：
+  P0 — 从旧版 EverMemOS REST API (localhost:1995/api/v1, GET /memories) 迁移到
+       EverOS 统一 Memory API v2 (POST /api/v2/memory/*)，Cloud 与 OSS 共用同一套
+       schema，参见 https://docs.evermind.ai/api-reference/introduction
+  沿用 v4 全部功能：config 集中管理、超时可配、失败熔断、命中率指标
 
-记忆涌现架构：
-  1. 每轮对话结束后 → asyncio.create_task(store_turn(...)) 后台存储
-  2. EverMemOS 自动提取 Episode / EventLog(atomic_fact) / Profile / Foresight
-  3. Session 开始时拉取 Profile + Foresight 文本 → 注入 Critic + Actor
-  4. 每轮 RRF 检索：event_log + episodic_memory + profile → 注入 Actor
-  5. Session 结束时 flush → 触发边界提取
-
-API 变化 (Cloud → Self-Hosted):
-  - Base URL:  api.evermind.ai/api/v0 → localhost:1995/api/v1
-  - Auth:      Bearer token → 无需 (local)
-  - SDK:       evermemos.AsyncEverMemOS → httpx.AsyncClient
-  - 接口字段完全兼容，仅 URL path 不同
+API 变化 (旧 EverMemOS → EverOS v2):
+  - Base URL:    自带 /api/v1 或 /api/v0 路径后缀 → 纯 host，如 "https://api.evermind.ai"
+                 （版本号现在是每个 endpoint 路径的一部分：/api/v2/memory/...）
+  - Endpoints:   GET /memories, GET /memories/search → POST /api/v2/memory/get,
+                 POST /api/v2/memory/search, POST /api/v2/memory/add, POST /api/v2/memory/flush
+  - 响应包裹:     {"result": {...}} → {"request_id": ..., "data": {...}}
+  - Scoping:     group_id (自定义) → session_id (write 时) + user_id/agent_id (read 时)
+  - Memory 类型:  profile / event_log / episodic_memory / foresight
+                 → 只剩 episode（内嵌 atomic_facts）/ profile / agent_case / agent_skill
+                 （event_log 并入 episode.atomic_facts；foresight 暂无对应类型，故本客户端
+                 的 foresight_text 始终为空，功能优雅降级）
+  - 鉴权:        Bearer token，用法不变
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ import asyncio
 import math
 import os
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -54,11 +54,14 @@ def _load_memory_config() -> dict:
     """
     defaults = {
         "enabled": True,
-        "base_url": "http://localhost:1995/api/v1",
-        "retrieve_method": "rrf",
+        "base_url": "https://api.evermind.ai",
+        "app_id": "openher",
+        "project_id": "default",
+        "retrieve_method": "hybrid",   # keyword | vector | hybrid | agentic (legacy "rrf" mapped to hybrid)
         "agentic_rollout_pct": 0,
         "search_timeout_sec": 3.0,
         "load_timeout_sec": 5.0,
+        "search_top_k": 10,
         "foresight_max_items": 3,
         "foresight_max_chars": 200,   # P2b: per-item char budget
         "profile_max_items": 5,
@@ -106,6 +109,15 @@ def _load_memory_config() -> dict:
 
 _CFG = _load_memory_config()
 
+# Legacy retrieve_method aliases → v2 SearchInput.method enum
+_METHOD_ALIASES = {"rrf": "hybrid"}
+_VALID_METHODS = {"keyword", "vector", "hybrid", "agentic"}
+
+
+def _normalize_method(method: str) -> str:
+    method = _METHOD_ALIASES.get(method, method)
+    return method if method in _VALID_METHODS else "hybrid"
+
 
 # ─────────────────────────────────────────────────────────────
 # Data Classes
@@ -114,13 +126,13 @@ _CFG = _load_memory_config()
 @dataclass
 class SessionContext:
     """
-    Per-session context pulled from EverMemOS at session start.
+    Per-session context pulled from EverOS at session start.
     Cached locally to avoid repeated API calls within the same session.
     """
     user_profile: str          # Human-readable profile text for Critic/Actor injection
     episode_summary: str       # Narrative episodes for "history recall" injection
-    foresight_text: str        # P1: Foresight prediction text for Actor injection
-    interaction_count: int     # Total past interactions with this user
+    foresight_text: str        # Foresight text — always empty (no v2 endpoint yet)
+    interaction_count: int     # Total past episodes with this user (proxy for interaction count)
     has_history: bool          # True if user has any stored memories
     relationship_depth: float  # 0~1, semantic richness-based (not pure count)
     pending_foresight: float   # 0~1, whether there are active foresight memories
@@ -185,13 +197,13 @@ def _fmt_latency(elapsed_ms: float) -> str:
 
 class EverMemOSClient:
     """
-    Async EverMemOS adapter for OpenHer (Self-Hosted — httpx).
+    Async EverOS adapter for OpenHer (Cloud + Self-Hosted — unified v2 API).
 
     All public methods are async. Use asyncio.create_task() for fire-and-forget
     storage operations to avoid blocking the main conversation flow.
 
-    v4: Uses httpx.AsyncClient to call EverMemOS open-source REST API
-    directly (localhost:1995/api/v1) instead of evermemos SDK cloud calls.
+    v5: Speaks the EverOS Memory API v2 (POST /api/v2/memory/*), shared between
+    EverOS Cloud (https://api.evermind.ai) and self-hosted OSS deployments.
     """
 
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None):
@@ -199,16 +211,16 @@ class EverMemOSClient:
             base_url
             or os.environ.get("EVERMEMOS_BASE_URL")
             or _CFG.get("base_url")
-            or "http://localhost:1995/api/v1"
+            or "https://api.evermind.ai"
         )
-        # Normalize: strip trailing slash, ensure /api/v1 suffix
+        # v2: base_url is just the host — no path suffix needed, every
+        # endpoint path already carries its own "/api/v2/..." prefix.
         self._base_url = self._base_url.rstrip("/")
-        if not self._base_url.endswith("/api/v1"):
-            # If user provides "http://localhost:1995", auto-append
-            if "/api/" not in self._base_url:
-                self._base_url += "/api/v1"
 
-        # Optional API key (for cloud fallback or authenticated setups)
+        self._app_id = _CFG.get("app_id", "openher")
+        self._project_id = _CFG.get("project_id", "default")
+
+        # Optional API key (required for Cloud, optional for local OSS)
         self._api_key = api_key or os.environ.get("EVERMEMOS_API_KEY")
 
         self._client: Optional[httpx.AsyncClient] = None
@@ -248,6 +260,9 @@ class EverMemOSClient:
         except Exception as e:
             print(f"⚠ EverMemOS init failed: {e}")
 
+    def _scope(self) -> dict:
+        return {"app_id": self._app_id, "project_id": self._project_id}
+
     async def verify_connection(self) -> bool:
         """Validate API key by making a lightweight request.
         Call at server startup to fail fast on auth errors.
@@ -256,15 +271,18 @@ class EverMemOSClient:
         if not self._initialized or not self._client:
             return False
         try:
-            resp = await self._client.request(
-                "GET", "/memories",
-                json={"user_id": "__healthcheck__", "memory_type": "profile", "page_size": 1},
+            resp = await self._client.post(
+                "/api/v2/memory/get",
+                json={**self._scope(), "user_id": "__healthcheck__", "memory_type": "profile", "page_size": 1},
                 timeout=8.0,
             )
             if resp.status_code == 401:
                 print(f"✗ EverMemOS API key 无效 (HTTP 401) — 请检查 .env 中的 EVERMEMOS_API_KEY")
                 self._initialized = False
                 return False
+            if resp.status_code == 403:
+                print(f"✗ EverMemOS 权限不足 (HTTP 403) — 可能是 v1 账号访问了 /api/v2 路由，请检查账号版本")
+                return True  # Don't disable — could be transient/config issue
             if resp.status_code == 200:
                 print(f"  ↳ EverMemOS API key 验证通过 ✓")
                 return True
@@ -290,9 +308,9 @@ class EverMemOSClient:
         group_id: str = "",
     ) -> SessionContext:
         """
-        Called once at session start. Pulls user profile + episodes + foresight
-        content from EverMemOS and builds a SessionContext for use throughout
-        the session.
+        Called once at session start. Pulls user profile + episodes (with
+        nested atomic facts) from EverOS and builds a SessionContext for use
+        throughout the session.
 
         Returns a zero-context SessionContext if unavailable or error.
         """
@@ -312,90 +330,61 @@ class EverMemOSClient:
         t0 = time.monotonic()
         try:
             timeout = _CFG["load_timeout_sec"]
+            max_eps = _CFG["episodes_max_items"]
 
-            async def _get_type(mtype: str):
+            async def _get(mtype: str, page_size: int):
                 try:
-                    body = {"memory_type": mtype}
-                    if group_id:
-                        body["group_ids"] = [group_id]
-                    else:
-                        body["user_id"] = user_id
-                    resp = await self._client.request(
-                        "GET", "/memories",
-                        json=body,
+                    resp = await self._client.post(
+                        "/api/v2/memory/get",
+                        json={
+                            **self._scope(),
+                            "user_id": user_id,
+                            "memory_type": mtype,
+                            "page_size": page_size,
+                            "sort_order": "desc",
+                        },
                         timeout=timeout,
                     )
                     if resp.status_code == 200:
-                        return resp.json()
+                        return resp.json().get("data", {})
                     return None
                 except Exception:
                     return None
 
-            results = await asyncio.gather(
-                _get_type("profile"),
-                _get_type("event_log"),
-                _get_type("episodic_memory"),
-                _get_type("foresight"),
+            profile_data, episode_data = await asyncio.gather(
+                _get("profile", 1),
+                _get("episode", max(max_eps, 10)),
             )
 
-            # Merge all memories from parallel responses
-            all_memories = []
-            for resp_data in results:
-                if resp_data and resp_data.get("result"):
-                    mems = resp_data["result"].get("memories", [])
-                    if isinstance(mems, list):
-                        all_memories.extend(mems)
+            profiles = (profile_data or {}).get("profiles", [])
+            episodes = (episode_data or {}).get("episodes", [])
+            interaction_count = (episode_data or {}).get("total_count", 0) or 0
 
-            if not all_memories:
+            if not profiles and not episodes:
                 self._cb.record_success()
                 return empty
 
             profile_lines = []
             fact_lines = []
             episode_lines = []
-            foresight_lines = []
-            interaction_count = 0
 
-            for mem in all_memories:
-                # Determine memory type from response structure
-                if "profile_data" in mem:
-                    # Profile type
-                    profile_data = mem.get("profile_data", {})
-                    if profile_data:
-                        for k, v in profile_data.items():
-                            if v and k not in ("id", "memory_type", "user_id", "user_name"):
-                                profile_lines.append(f"{k}: {v}")
-                    interaction_count += mem.get("memcell_count", 0) or 0
+            if profiles:
+                pdata = profiles[0].get("profile_data") or {}
+                for k, v in pdata.items():
+                    if v and k not in ("id", "memory_type", "user_id", "user_name"):
+                        profile_lines.append(f"{k}: {v}")
 
-                elif "atomic_fact" in mem:
-                    # EventLog type
-                    fact = mem.get("atomic_fact", "")
-                    if fact and fact.strip():
-                        fact_lines.append(fact.strip())
-
-                elif "episode_id" in mem or "summary" in mem:
-                    # Episodic memory type
-                    summary = (
-                        mem.get("summary")
-                        or mem.get("narrative")
-                        or mem.get("content")
-                    )
-                    if summary and summary.strip():
-                        episode_lines.append(summary.strip())
-
-                elif "foresight" in mem:
-                    # Foresight type
-                    content = (
-                        mem.get("content")
-                        or mem.get("foresight")
-                        or mem.get("prediction")
-                        or mem.get("summary")
-                    )
-                    if content and content.strip():
-                        foresight_lines.append(content.strip())
+            max_facts = _CFG["facts_max_items"]
+            for ep in episodes:
+                summary = ep.get("summary") or ""
+                if summary.strip() and len(episode_lines) < max_eps:
+                    episode_lines.append(summary.strip())
+                for fact in ep.get("atomic_facts") or []:
+                    content = fact.get("content", "")
+                    if content.strip() and len(fact_lines) < max_facts:
+                        fact_lines.append(content.strip())
 
             # Build readable profile text
-            max_facts = _CFG["facts_max_items"]
             max_profile = _CFG["profile_max_items"]
             parts = []
             if profile_lines:
@@ -404,17 +393,10 @@ class EverMemOSClient:
                 parts.append("【已知偏好/事实】" + "；".join(fact_lines[:max_facts]))
             user_profile = "\n".join(parts) if parts else ""
 
-            # Episode summary (latest 3)
-            max_eps = _CFG["episodes_max_items"]
-            episode_summary = "；".join(episode_lines[-max_eps:]) if episode_lines else ""
+            episode_summary = "；".join(episode_lines) if episode_lines else ""
 
-            # P1+P2b: Foresight text with item count AND per-item char budget
-            max_fs = _CFG["foresight_max_items"]
-            max_fs_chars = _CFG.get("foresight_max_chars", 200)
+            # No v2 endpoint for foresight yet — always empty (graceful degradation)
             foresight_text = ""
-            if foresight_lines:
-                fs_items = [s[:max_fs_chars] for s in foresight_lines[:max_fs]]
-                foresight_text = "；".join(fs_items)
 
             # Semantic relationship depth (data richness based)
             data_richness = (
@@ -426,9 +408,6 @@ class EverMemOSClient:
             if data_richness == 0 and interaction_count > 0:
                 depth = 1.0 - math.exp(-interaction_count / 40.0)
 
-            foresight_count = len(foresight_lines)
-            pending_fs = 1.0 - math.exp(-foresight_count / 1.5) if foresight_count > 0 else 0.0
-
             self._cb.record_success()
             elapsed_ms = (time.monotonic() - t0) * 1000
 
@@ -437,13 +416,13 @@ class EverMemOSClient:
                 episode_summary=episode_summary,
                 foresight_text=foresight_text,
                 interaction_count=interaction_count,
-                has_history=bool(all_memories),
+                has_history=bool(profiles or episodes),
                 relationship_depth=round(depth, 3),
-                pending_foresight=round(pending_fs, 3),
+                pending_foresight=0.0,
                 _fact_count=len(fact_lines),
                 _profile_count=len(profile_lines),
                 _episode_count=len(episode_lines),
-                _foresight_count=foresight_count,
+                _foresight_count=0,
             )
 
             if ctx.has_history and _CFG["log_hit_rates"]:
@@ -451,8 +430,7 @@ class EverMemOSClient:
                     f"  [evermemos] 📚 loaded{_fmt_latency(elapsed_ms)}: "
                     f"{interaction_count} interactions, depth={depth:.2f}, "
                     f"facts={len(fact_lines)}, profile={len(profile_lines)}, "
-                    f"episodes={len(episode_lines)}, foresights={foresight_count}"
-                    + (f" [foresight_text: {foresight_text[:40]}...]" if foresight_text else "")
+                    f"episodes={len(episode_lines)}"
                 )
 
             return ctx
@@ -474,49 +452,54 @@ class EverMemOSClient:
         agent_reply: str,
     ) -> None:
         """
-        Store one conversation turn (user + agent messages) to EverMemOS.
+        Store one conversation turn (user + agent messages) to EverOS.
         Called as asyncio.create_task — fire and forget, never blocks.
 
-        EverMemOS automatically extracts Episodes, EventLogs (atomic facts),
-        Profiles, and Foresights from stored messages.
+        session_id = group_id (stable per user↔persona conversation thread).
+        Flushes immediately after add to trigger near-real-time extraction
+        (v2 splits this into a separate /flush call instead of a per-message
+        flush flag).
         """
         if not self.available:
             return
 
-        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime())
+        now_ms = int(time.time() * 1000)
+        session_id = group_id or f"{persona_id}__{user_id}"
 
         try:
-            # Store user message
-            r1 = await self._client.post("/memories", json={
-                "content": user_message,
-                "create_time": now_iso,
-                "message_id": str(uuid.uuid4()),
-                "sender": user_id,
-                "sender_name": user_name,
-                "role": "user",
-                "group_id": group_id,
+            resp = await self._client.post("/api/v2/memory/add", json={
+                **self._scope(),
+                "session_id": session_id,
+                "messages": [
+                    {
+                        "sender_id": user_id,
+                        "sender_name": user_name,
+                        "role": "user",
+                        "timestamp": now_ms,
+                        "content": user_message,
+                    },
+                    {
+                        "sender_id": persona_id,
+                        "sender_name": persona_name,
+                        "role": "assistant",
+                        "timestamp": now_ms + 1,
+                        "content": agent_reply,
+                    },
+                ],
             })
-            print(f"  [evermemos] POST user msg: HTTP {r1.status_code} gid={group_id} sender={user_id}")
-            if r1.status_code not in (200, 202):
-                print(f"  [evermemos] store user msg failed: {r1.text[:200]}")
+            print(f"  [evermemos] POST add: HTTP {resp.status_code} session={session_id}")
+            if resp.status_code not in (200, 202):
+                print(f"  [evermemos] store turn failed: {resp.text[:200]}")
                 self._cb.record_failure()
                 return
-            # Store agent reply (flush=True → trigger immediate memory extraction)
-            r2 = await self._client.post("/memories", json={
-                "content": agent_reply,
-                "create_time": now_iso,
-                "message_id": str(uuid.uuid4()),
-                "sender": persona_id,
-                "sender_name": persona_name,
-                "role": "assistant",
-                "group_id": group_id,
-                "flush": True,
+
+            flush_resp = await self._client.post("/api/v2/memory/flush", json={
+                **self._scope(),
+                "session_id": session_id,
             })
-            print(f"  [evermemos] POST agent msg: HTTP {r2.status_code} gid={group_id} sender={persona_id} flush=True")
-            if r2.status_code not in (200, 202):
-                print(f"  [evermemos] store agent msg failed: {r2.text[:200]}")
-                self._cb.record_failure()
-                return
+            if flush_resp.status_code not in (200, 202):
+                print(f"  [evermemos] flush failed: {flush_resp.text[:200]}")
+
             self._cb.record_success()
 
         except Exception as e:
@@ -533,24 +516,28 @@ class EverMemOSClient:
     ) -> None:
         """
         Store a proactive message (AI-initiated, no user_message).
-        Uses message_id=tick_id for idempotent retry (R25).
+
+        Note: v2's MessageItem has no message_id field, so unlike the old
+        API this call has no built-in idempotent-retry key — duplicate
+        delivery is guarded upstream by the outbox state machine instead.
         """
         if not self.available:
             return
 
-        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime())
-        msg_id = f"proactive_{tick_id}"
+        now_ms = int(time.time() * 1000)
+        session_id = group_id or f"{persona_id}__proactive"
 
         try:
-            await self._client.post("/memories", json={
-                "content": reply,
-                "create_time": now_iso,
-                "message_id": msg_id,
-                "sender": persona_id,
-                "sender_name": persona_name,
-                "role": "assistant",
-                "group_id": group_id,
-                "refer_list": ["proactive"],
+            await self._client.post("/api/v2/memory/add", json={
+                **self._scope(),
+                "session_id": session_id,
+                "messages": [{
+                    "sender_id": persona_id,
+                    "sender_name": persona_name,
+                    "role": "assistant",
+                    "timestamp": now_ms,
+                    "content": reply,
+                }],
             })
             self._cb.record_success()
             print(f"  [evermemos] stored proactive turn (tick={tick_id[:8]})")
@@ -565,22 +552,17 @@ class EverMemOSClient:
         group_id: str,
     ) -> None:
         """
-        Signal session end to EverMemOS (flush = boundary trigger).
-        Forces memory extraction from buffered messages.
+        Signal session end to EverOS — forces memory extraction from
+        buffered messages via the dedicated /flush endpoint.
         """
         if not self.available:
             return
 
+        session_id = group_id or f"{persona_id}__{user_id}"
         try:
-            await self._client.post("/memories", json={
-                "content": "[session_end]",
-                "create_time": time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime()),
-                "message_id": str(uuid.uuid4()),
-                "sender": persona_id,
-                "sender_name": "system",
-                "role": "assistant",
-                "group_id": group_id,
-                "flush": True,
+            await self._client.post("/api/v2/memory/flush", json={
+                **self._scope(),
+                "session_id": session_id,
             })
             print(f"  [evermemos] 🔚 session flushed for {user_id}")
         except Exception as e:
@@ -618,8 +600,8 @@ class EverMemOSClient:
         """
         Search for memories most relevant to the current user message.
 
-        P1 improvement: Also searches profile type and returns profile context.
-        Uses retrieve_method from config (rrf / hybrid / agentic).
+        Uses retrieve_method from config (keyword / vector / hybrid / agentic;
+        legacy "rrf" is mapped to "hybrid").
 
         Returns: (relevant_facts, relevant_episodes, relevant_profile)
                  Empty strings on error or no results.
@@ -628,7 +610,7 @@ class EverMemOSClient:
             return "", "", ""
 
         t0 = time.monotonic()
-        retrieve_method = _CFG.get("retrieve_method", "rrf")
+        retrieve_method = _normalize_method(_CFG.get("retrieve_method", "hybrid"))
 
         # P2: Agentic rollout percentage
         agentic_pct = _CFG.get("agentic_rollout_pct", 0)
@@ -638,19 +620,16 @@ class EverMemOSClient:
                 retrieve_method = "agentic"
 
         try:
-            # EverMemOS API: GET /memories/search with JSON body
-            body = {
-                "query": query,
-                "retrieve_method": retrieve_method,
-            }
-            if group_id:
-                body["group_ids"] = [group_id]
-            else:
-                body["user_id"] = user_id
-            resp = await self._client.request(
-                "GET",
-                "/memories/search",
-                json=body,
+            resp = await self._client.post(
+                "/api/v2/memory/search",
+                json={
+                    **self._scope(),
+                    "query": query,
+                    "method": retrieve_method,
+                    "user_id": user_id,
+                    "top_k": _CFG.get("search_top_k", 10),
+                    "include_profile": True,
+                },
                 timeout=_CFG["search_timeout_sec"],
             )
 
@@ -661,11 +640,11 @@ class EverMemOSClient:
                 self._cb.record_success()
                 return "", "", ""
 
-            data = resp.json()
-            result = data.get("result", {})
-            memories = result.get("memories", [])
+            data = resp.json().get("data", {})
+            episodes_resp = data.get("episodes", [])
+            profiles_resp = data.get("profiles", [])
 
-            if not memories:
+            if not episodes_resp and not profiles_resp:
                 print(f"  [evermemos] 🔍 search: 0 results{_fmt_latency(elapsed_ms)} [{retrieve_method}]")
                 self._cb.record_success()
                 return "", "", ""
@@ -678,28 +657,21 @@ class EverMemOSClient:
             max_eps = _CFG["episodes_max_items"]
             max_profile = _CFG["profile_max_items"]
 
-            for mem in memories:
-                if "atomic_fact" in mem and len(facts) < max_facts:
-                    fact = mem.get("atomic_fact", "")
-                    if fact and fact.strip():
-                        facts.append(fact.strip())
+            for ep in episodes_resp:
+                summary = ep.get("summary") or ""
+                if summary.strip() and len(episodes) < max_eps:
+                    episodes.append(summary.strip())
+                for fact in ep.get("atomic_facts") or []:
+                    content = fact.get("content", "")
+                    if content.strip() and len(facts) < max_facts:
+                        facts.append(content.strip())
 
-                elif ("episode_id" in mem or "summary" in mem) and len(episodes) < max_eps:
-                    summary = (
-                        mem.get("summary")
-                        or mem.get("narrative")
-                        or mem.get("content")
-                    )
-                    if summary and summary.strip():
-                        episodes.append(summary.strip())
-
-                elif "profile_data" in mem and len(profile_attrs) < max_profile:
-                    profile_data = mem.get("profile_data", {})
-                    if profile_data:
-                        for k, v in profile_data.items():
-                            if v and len(profile_attrs) < max_profile:
-                                if k not in ("id", "memory_type", "user_id", "user_name"):
-                                    profile_attrs.append(f"{k}: {v}")
+            if profiles_resp:
+                pdata = profiles_resp[0].get("profile_data") or {}
+                for k, v in pdata.items():
+                    if v and len(profile_attrs) < max_profile:
+                        if k not in ("id", "memory_type", "user_id", "user_name"):
+                            profile_attrs.append(f"{k}: {v}")
 
             relevant_facts = "；".join(facts) if facts else ""
             relevant_episodes = "；".join(episodes) if episodes else ""

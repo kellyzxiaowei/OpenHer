@@ -1,24 +1,28 @@
 # ─────────────────────────────────────────────
 # OpenHer — Memory Configuration
 # ─────────────────────────────────────────────
-# All EverMemOS integration toggles in one place.
+# All EverOS (formerly EverMemOS) integration toggles in one place.
 # Override any value with env var: OPENHER_MEMORY__<KEY>=value
 
 evermemos:
   enabled: true                  # Master switch — false = local mode only
-  base_url: "https://api.evermind.ai/api/v0"  # Cloud EverMemOS
+  base_url: "https://api.evermind.ai"  # EverOS Cloud (v2 API — no path suffix)
+  app_id: "openher"              # Scope partition (must match on read/write)
+  project_id: "default"          # Second half of the scope partition
 
   # Retrieval settings
-  retrieve_method: "rrf"         # rrf | hybrid | agentic
+  retrieve_method: "hybrid"      # keyword | vector | hybrid | agentic (legacy "rrf" auto-mapped to hybrid)
   agentic_rollout_pct: 0         # 0-100: % of requests using agentic (A/B)
   search_timeout_sec: 3.0        # Hard timeout per search call
   load_timeout_sec: 5.0          # Hard timeout for session context load
+  search_top_k: 10               # Max hits per search call
 
   # Budget limits (max items injected into Actor prompt)
+  # NOTE: foresight has no v2 endpoint yet — these are unused until EverOS adds one.
   foresight_max_items: 3         # Max foresight predictions to inject
   foresight_max_chars: 200       # Max chars per foresight item (prevents prompt bloat)
   profile_max_items: 5           # Max profile attrs from search
-  facts_max_items: 5             # Max event_log facts from RRF
+  facts_max_items: 5             # Max atomic facts (nested in episodes) from RRF
   episodes_max_items: 3          # Max episode summaries from RRF
 
   # Circuit breaker
